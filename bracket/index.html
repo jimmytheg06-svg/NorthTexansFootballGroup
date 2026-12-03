@@ -9,6 +9,9 @@
 <link rel="icon" type="image/png" sizes="32x32" href="../images/icon-32.png" />
 <link rel="icon" type="image/png" sizes="192x192" href="../images/icon-192.png" />
 <link rel="apple-touch-icon" sizes="180x180" href="../images/icon-180.png" />
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
 <style>
   @font-face {
     font-family: "Inter";
@@ -91,6 +94,23 @@
     background: var(--surface-2); border: 1px solid var(--border); font-size: 0.88rem; color: var(--steel); text-align: center;
   }
   .conn-banner.err { border-color: var(--red); color: #ffb3bd; }
+
+  .auth-box {
+    max-width: 420px; margin: 0 auto 18px; padding: 14px 16px; border-radius: var(--radius);
+    background: var(--surface); border: 1px solid var(--border); text-align: center;
+  }
+  .auth-box.signed-in { display: flex; align-items: center; justify-content: center; gap: 12px; flex-wrap: wrap; }
+  .auth-box .who { font-weight: 700; color: var(--gold); font-size: 0.92rem; }
+  .auth-box form { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; align-items: center; }
+  .auth-box input {
+    padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--navy-dark);
+    color: var(--heading); font-size: 0.88rem; width: 160px;
+  }
+  .auth-box .hint { color: var(--steel); font-size: 0.78rem; margin-top: 8px; }
+  .viewonly-pill {
+    display: inline-block; margin-top: 8px; font-size: 0.74rem; letter-spacing: 0.04em; text-transform: uppercase;
+    color: var(--steel); background: var(--surface-2); border: 1px solid var(--border); border-radius: 999px; padding: 3px 10px;
+  }
 
   nav.div-tabs, nav.sub-tabs {
     display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin-bottom: 16px;
@@ -225,6 +245,7 @@
   <div class="backlink"><a href="../index.html">← Back to GoalBuster Cup site</a></div>
 
   <div id="connBanner"></div>
+  <div id="authBox"></div>
 
   <nav class="div-tabs" id="divTabs"></nav>
   <nav class="sub-tabs" id="subTabs"></nav>
@@ -236,12 +257,26 @@
 <div id="modalRoot"></div>
 
 <script>
-// ---- Firebase Realtime Database config ----
-// Replace with your project's Realtime Database URL (see setup steps).
-// Example: "https://gb-cup-12345-default-rtdb.firebaseio.com"
-const FIREBASE_DB_URL = "https://YOUR-PROJECT-default-rtdb.firebaseio.com";
+// ---- Firebase project config ----
+// Firebase Console → Project settings → Your apps → Web app (</>) gives you this block.
+const firebaseConfig = {
+  apiKey: "YOUR_API_KEY",
+  authDomain: "YOUR_PROJECT.firebaseapp.com",
+  databaseURL: "https://YOUR_PROJECT-default-rtdb.firebaseio.com",
+  projectId: "YOUR_PROJECT",
+  storageBucket: "YOUR_PROJECT.appspot.com",
+  messagingSenderId: "0",
+  appId: "YOUR_APP_ID",
+};
 const DB_PATH = "gb-bracket"; // top-level node this tool owns in the DB
-const POLL_MS = 8000;
+
+const CONFIGURED = !firebaseConfig.apiKey.includes('YOUR_');
+let auth = null, rtdb = null;
+if (CONFIGURED) {
+  firebase.initializeApp(firebaseConfig);
+  auth = firebase.auth();
+  rtdb = firebase.database();
+}
 
 const DIVISIONS = [
   { key: 'open',   label: 'Open Division' },
@@ -258,7 +293,9 @@ const DEFAULT_TEAMS = {
 let active = 'open';
 let subtab = 'groups';
 const data = { open: null, '35plus': null, '40plus': null };
-let pollTimer = null;
+let currentUser = null;
+let editable = false;
+let activeListenerRef = null;
 let dbOk = true;
 
 function uid() { return 't' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
@@ -276,6 +313,7 @@ function defaultDoc(div) {
 }
 
 function normalize(raw, div) {
+  if (!raw) return defaultDoc(div);
   const teams = Array.isArray(raw.teams) ? raw.teams.filter((t) => t && t.id && t.name) : [];
   const groupCount = Number.isInteger(raw.groupCount) ? raw.groupCount : 0;
   const groups = {};
@@ -287,8 +325,6 @@ function normalize(raw, div) {
   const bracketScores = (raw.bracketScores && typeof raw.bracketScores === 'object') ? raw.bracketScores : {};
   return { teams, groupCount, groups, matches, bracketSize, bracketSlots, bracketScores };
 }
-
-function dbUrl(div) { return FIREBASE_DB_URL + '/' + DB_PATH + '/' + div + '.json'; }
 
 function esc(s) {
   const d = document.createElement('div');
@@ -323,66 +359,110 @@ function initials(name) {
   return name.trim().split(/\s+/).map((w) => w[0]).join('').slice(0, 3).toUpperCase();
 }
 
-async function loadDivision(div) {
-  try {
-    const res = await fetch(dbUrl(div));
-    const raw = await res.json();
-    dbOk = true;
-    return raw ? normalize(raw, div) : defaultDoc(div);
-  } catch (e) {
-    dbOk = false;
-    return data[div] || defaultDoc(div);
-  }
-}
-
-async function saveDivision(div, doc) {
-  try {
-    await fetch(dbUrl(div), { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(doc) });
-    dbOk = true;
-  } catch (e) {
-    dbOk = false;
-    showToast("Couldn't save — check your connection");
-  }
-  renderConnBanner();
-}
-
 function renderConnBanner() {
   const el = document.getElementById('connBanner');
   el.innerHTML = '';
-  if (FIREBASE_DB_URL.includes('YOUR-PROJECT')) {
+  if (!CONFIGURED) {
     const b = document.createElement('div');
     b.className = 'conn-banner err';
-    b.innerHTML = '⚠️ Not connected to a database yet. Open this file and set <code>FIREBASE_DB_URL</code> near the top of the script, then re-upload it to GitHub. Until then nothing you do here is saved.';
+    b.innerHTML = '⚠️ Not connected to a database yet. Open this file and set <code>firebaseConfig</code> near the top of the script (Firebase Console → Project settings → Your apps → Web app), then re-upload it to GitHub. Until then nothing you do here is saved.';
     el.appendChild(b);
   } else if (!dbOk) {
     const b = document.createElement('div');
     b.className = 'conn-banner err';
-    b.textContent = "Couldn't reach the database — changes here are not saving. Check your connection.";
+    b.textContent = "Couldn't reach the database — changes here may not be saving. Check your connection.";
     el.appendChild(b);
   }
 }
 
-async function init() {
-  renderConnBanner();
-  renderDivTabs();
-  renderSubTabs();
-  data[active] = await loadDivision(active);
-  document.getElementById('statusLine').textContent = 'Synced';
-  renderDivTabs();
-  renderMain();
-  DIVISIONS.filter((d) => d.key !== active).forEach(async (d) => { data[d.key] = await loadDivision(d.key); renderDivTabs(); });
-  startPolling();
+function renderAuthBox() {
+  const el = document.getElementById('authBox');
+  el.innerHTML = '';
+  if (!CONFIGURED) return;
+  const box = document.createElement('div');
+  box.className = 'auth-box' + (currentUser ? ' signed-in' : '');
+  if (currentUser) {
+    box.innerHTML = '<span class="who">Signed in as ' + esc(currentUser.email) + '</span>';
+    const out = document.createElement('button');
+    out.className = 'btn ghost small';
+    out.textContent = 'Sign out';
+    out.onclick = () => auth.signOut();
+    box.appendChild(out);
+  } else {
+    box.innerHTML =
+      '<form id="signInForm">' +
+        '<input type="email" id="authEmail" placeholder="Organizer email" required autocomplete="username">' +
+        '<input type="password" id="authPass" placeholder="Password" required autocomplete="current-password">' +
+        '<button class="btn gold small" type="submit">Sign in to edit</button>' +
+      '</form>' +
+      '<div class="viewonly-pill">👀 Viewing live — sign in to make changes</div>';
+    el.appendChild(box);
+    box.querySelector('#signInForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const email = document.getElementById('authEmail').value.trim();
+      const pass = document.getElementById('authPass').value;
+      try {
+        await auth.signInWithEmailAndPassword(email, pass);
+        showToast('Signed in');
+      } catch (err) {
+        showToast('Sign-in failed — check email/password');
+      }
+    });
+    return;
+  }
+  el.appendChild(box);
 }
 
-function startPolling() {
-  if (pollTimer) clearInterval(pollTimer);
-  pollTimer = setInterval(async () => {
-    const fresh = await loadDivision(active);
-    data[active] = fresh;
-    renderDivTabs();
-    renderMain();
+async function saveDivision(div, doc) {
+  if (!CONFIGURED) { showToast('Not connected to a database yet.'); return; }
+  try {
+    await rtdb.ref(DB_PATH + '/' + div).set(doc);
+    dbOk = true;
+  } catch (e) {
+    dbOk = false;
+    showToast("Couldn't save — " + (e && e.message ? e.message : 'check your connection'));
+  }
+  renderConnBanner();
+}
+
+function listenDivision(div) {
+  if (activeListenerRef) { activeListenerRef.off(); activeListenerRef = null; }
+  if (!CONFIGURED) { data[div] = defaultDoc(div); renderAfterLoad(); return; }
+  const ref = rtdb.ref(DB_PATH + '/' + div);
+  activeListenerRef = ref;
+  ref.on('value', (snap) => {
+    dbOk = true;
+    data[div] = normalize(snap.val(), div);
+    renderAfterLoad();
+  }, (err) => {
+    dbOk = false;
     renderConnBanner();
-  }, POLL_MS);
+    showToast("Couldn't load " + div + " (" + err.message + ")");
+  });
+}
+
+function renderAfterLoad() {
+  document.getElementById('statusLine').textContent = CONFIGURED ? 'Synced live' : 'Not connected';
+  renderDivTabs();
+  renderConnBanner();
+  renderMain();
+}
+
+async function init() {
+  renderConnBanner();
+  renderAuthBox();
+  renderDivTabs();
+  renderSubTabs();
+  if (CONFIGURED) {
+    auth.onAuthStateChanged((user) => {
+      currentUser = user;
+      editable = !!user;
+      renderAuthBox();
+      renderDivTabs();
+      renderMain();
+    });
+  }
+  listenDivision(active);
 }
 
 function currentDoc() { return data[active] || defaultDoc(active); }
@@ -422,9 +502,15 @@ function shuffled(arr) {
   return a;
 }
 
+function requireEditable() {
+  if (!editable) { showToast('Sign in as an organizer to make changes.'); return false; }
+  return true;
+}
+
 // ---------- Groups actions ----------
 
 function setGroupCount(n) {
+  if (!requireEditable()) return;
   const doc = currentDoc();
   const hasProgress = doc.groupCount > 0 && (Object.values(doc.groups).some((a) => a.length > 0) || doc.matches.length > 0);
   const doIt = async () => {
@@ -441,6 +527,7 @@ function setGroupCount(n) {
 }
 
 async function addTeam(name) {
+  if (!requireEditable()) return;
   name = name.trim();
   if (!name) return;
   const doc = currentDoc();
@@ -451,6 +538,7 @@ async function addTeam(name) {
 }
 
 async function removeTeam(teamId) {
+  if (!requireEditable()) return;
   const doc = currentDoc();
   const teams = doc.teams.filter((t) => t.id !== teamId);
   const groups = {};
@@ -464,6 +552,7 @@ async function removeTeam(teamId) {
 }
 
 async function assignToGroup(teamId, letter) {
+  if (!requireEditable()) return;
   const doc = currentDoc();
   const groups = {};
   Object.keys(doc.groups).forEach((L) => { groups[L] = doc.groups[L].filter((id) => id !== teamId); });
@@ -475,6 +564,7 @@ async function assignToGroup(teamId, letter) {
 }
 
 async function removeFromGroup(teamId) {
+  if (!requireEditable()) return;
   const doc = currentDoc();
   const groups = {};
   Object.keys(doc.groups).forEach((L) => { groups[L] = doc.groups[L].filter((id) => id !== teamId); });
@@ -486,6 +576,7 @@ async function removeFromGroup(teamId) {
 }
 
 async function addMatch(letter, homeId, awayId, homeScore, awayScore) {
+  if (!requireEditable()) return;
   const doc = currentDoc();
   const m = { id: uid(), group: letter, homeId, awayId, homeScore, awayScore };
   const newDoc = { ...doc, matches: [...doc.matches, m] };
@@ -495,6 +586,7 @@ async function addMatch(letter, homeId, awayId, homeScore, awayScore) {
 }
 
 async function removeMatch(matchId) {
+  if (!requireEditable()) return;
   const doc = currentDoc();
   const newDoc = { ...doc, matches: doc.matches.filter((m) => m.id !== matchId) };
   data[active] = newDoc;
@@ -505,6 +597,7 @@ async function removeMatch(matchId) {
 // ---------- Bracket actions ----------
 
 function setBracketSize(n) {
+  if (!requireEditable()) return;
   const doc = currentDoc();
   const hasProgress = doc.bracketSize > 0 && (doc.bracketSlots.some(Boolean) || Object.keys(doc.bracketScores).length > 0);
   const doIt = async () => {
@@ -519,6 +612,7 @@ function setBracketSize(n) {
 }
 
 async function placeInSlot(teamId, slotIndex) {
+  if (!requireEditable()) return;
   const doc = currentDoc();
   const bracketSlots = doc.bracketSlots.slice();
   for (let i = 0; i < bracketSlots.length; i++) { if (bracketSlots[i] === teamId) bracketSlots[i] = null; }
@@ -530,6 +624,7 @@ async function placeInSlot(teamId, slotIndex) {
 }
 
 async function clearSlot(slotIndex) {
+  if (!requireEditable()) return;
   const doc = currentDoc();
   const bracketSlots = doc.bracketSlots.slice();
   bracketSlots[slotIndex] = null;
@@ -553,6 +648,7 @@ function roundTeams(doc, round) {
 function totalRounds(bracketSize) { return bracketSize > 0 ? Math.log2(bracketSize) : 0; }
 
 async function saveMatchScore(round, matchIndex, homeId, awayId, homeScore, awayScore) {
+  if (!requireEditable()) return;
   const doc = currentDoc();
   let winnerId = null;
   if (homeScore !== null && awayScore !== null) {
@@ -570,6 +666,7 @@ async function saveMatchScore(round, matchIndex, homeId, awayId, homeScore, away
 }
 
 async function setWinnerOverride(round, matchIndex, winnerId) {
+  if (!requireEditable()) return;
   const doc = currentDoc();
   const key = 'r' + round + 'm' + matchIndex;
   const existing = doc.bracketScores[key] || { homeScore: null, awayScore: null, winnerId: null };
@@ -594,6 +691,7 @@ function clearDownstream(bracketScores, round, matchIndex, bracketSize) {
 }
 
 function fillFromGroupWinners() {
+  if (!requireEditable()) return;
   const doc = currentDoc();
   if (!doc.groupCount || !doc.bracketSize) { showToast('Set up groups and a bracket size first.'); return; }
   const letters = groupLetters(doc.groupCount);
@@ -629,12 +727,12 @@ function renderDivTabs() {
     btn.dataset.div = d.key;
     btn.className = d.key === active ? 'active' : '';
     btn.textContent = d.label;
-    btn.onclick = async () => {
+    btn.onclick = () => {
       active = d.key;
       renderDivTabs();
-      if (!data[active]) { data[active] = await loadDivision(active); }
+      data[active] = data[active] || defaultDoc(active);
       renderMain();
-      startPolling();
+      listenDivision(active);
     };
     el.appendChild(btn);
   });
@@ -664,18 +762,22 @@ function renderGroupsPanel(el, doc) {
   const panel = document.createElement('div');
   panel.className = 'panel';
   panel.innerHTML = '<h2>Set Up Groups</h2>';
-  const setupRow = document.createElement('div');
-  setupRow.className = 'setup-row';
-  setupRow.innerHTML =
-    '<label style="font-weight:700">Number of groups</label>' +
-    '<input type="number" id="groupCountInput" min="1" max="' + Math.max(1, doc.teams.length) + '" value="' + (doc.groupCount || Math.max(1, Math.min(4, Math.ceil(doc.teams.length / 4)))) + '">' +
-    '<button class="btn primary" id="setGroupsBtn">Set groups</button>';
-  panel.appendChild(setupRow);
-  setupRow.querySelector('#setGroupsBtn').onclick = () => {
-    const n = parseInt(document.getElementById('groupCountInput').value, 10);
-    if (!Number.isInteger(n) || n < 1) { showToast('Enter a valid number of groups'); return; }
-    setGroupCount(n);
-  };
+  if (editable) {
+    const setupRow = document.createElement('div');
+    setupRow.className = 'setup-row';
+    setupRow.innerHTML =
+      '<label style="font-weight:700">Number of groups</label>' +
+      '<input type="number" id="groupCountInput" min="1" max="' + Math.max(1, doc.teams.length) + '" value="' + (doc.groupCount || Math.max(1, Math.min(4, Math.ceil(doc.teams.length / 4)))) + '">' +
+      '<button class="btn primary" id="setGroupsBtn">Set groups</button>';
+    panel.appendChild(setupRow);
+    setupRow.querySelector('#setGroupsBtn').onclick = () => {
+      const n = parseInt(document.getElementById('groupCountInput').value, 10);
+      if (!Number.isInteger(n) || n < 1) { showToast('Enter a valid number of groups'); return; }
+      setGroupCount(n);
+    };
+  } else {
+    panel.innerHTML += '<div class="muted">' + doc.groupCount + ' group' + (doc.groupCount === 1 ? '' : 's') + ' set — sign in to change.</div>';
+  }
   el.appendChild(panel);
 
   const layout = document.createElement('div');
@@ -688,24 +790,26 @@ function renderGroupsPanel(el, doc) {
   poolList.className = 'pool-list';
   const assigned = assignedGroupIds(doc);
   const unassigned = doc.teams.filter((t) => !assigned.has(t.id));
-  if (unassigned.length === 0) poolList.innerHTML = '<div class="muted">' + (doc.teams.length ? 'Every team is in a group.' : 'No teams yet — add one below.') + '</div>';
+  if (unassigned.length === 0) poolList.innerHTML = '<div class="muted">' + (doc.teams.length ? 'Every team is in a group.' : 'No teams yet.') + '</div>';
   unassigned.forEach((t) => poolList.appendChild(makeTeamChip(t)));
   poolPanel.appendChild(poolList);
-  const addRow = document.createElement('div');
-  addRow.className = 'add-row';
-  addRow.innerHTML = '<input type="text" id="addTeamInput" placeholder="Add a team…" maxlength="60"><button class="btn gold" id="addTeamBtn">Add</button>';
-  poolPanel.appendChild(addRow);
-  addRow.querySelector('#addTeamBtn').onclick = () => {
-    const input = document.getElementById('addTeamInput');
-    addTeam(input.value);
-    input.value = '';
-  };
-  addRow.querySelector('#addTeamInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') addRow.querySelector('#addTeamBtn').click(); });
+  if (editable) {
+    const addRow = document.createElement('div');
+    addRow.className = 'add-row';
+    addRow.innerHTML = '<input type="text" id="addTeamInput" placeholder="Add a team…" maxlength="60"><button class="btn gold" id="addTeamBtn">Add</button>';
+    poolPanel.appendChild(addRow);
+    addRow.querySelector('#addTeamBtn').onclick = () => {
+      const input = document.getElementById('addTeamInput');
+      addTeam(input.value);
+      input.value = '';
+    };
+    addRow.querySelector('#addTeamInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') addRow.querySelector('#addTeamBtn').click(); });
+  }
   layout.appendChild(poolPanel);
 
   const rightCol = document.createElement('div');
   if (doc.groupCount === 0) {
-    rightCol.innerHTML = '<div class="empty-state">Set the number of groups above, then drag teams in.</div>';
+    rightCol.innerHTML = '<div class="empty-state">' + (editable ? 'Set the number of groups above, then drag teams in.' : 'Groups have not been set up yet.') + '</div>';
   } else {
     const grid = document.createElement('div');
     grid.className = 'groups-grid';
@@ -717,13 +821,15 @@ function renderGroupsPanel(el, doc) {
       drop.className = 'group-drop';
       drop.innerHTML = '<h3>Group ' + L + '</h3>';
       (doc.groups[L] || []).forEach((id) => { if (byId[id]) drop.appendChild(makeTeamChip(byId[id], () => removeFromGroup(id))); });
-      drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('dragover'); });
-      drop.addEventListener('dragleave', () => drop.classList.remove('dragover'));
-      drop.addEventListener('drop', (e) => {
-        e.preventDefault(); drop.classList.remove('dragover');
-        const tid = e.dataTransfer.getData('text/plain');
-        if (tid) assignToGroup(tid, L);
-      });
+      if (editable) {
+        drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('dragover'); });
+        drop.addEventListener('dragleave', () => drop.classList.remove('dragover'));
+        drop.addEventListener('drop', (e) => {
+          e.preventDefault(); drop.classList.remove('dragover');
+          const tid = e.dataTransfer.getData('text/plain');
+          if (tid) assignToGroup(tid, L);
+        });
+      }
       grid.appendChild(drop);
     });
     rightCol.appendChild(grid);
@@ -750,7 +856,7 @@ function renderGroupsPanel(el, doc) {
         sPanel.innerHTML += html;
       }
 
-      if (members.length >= 2) {
+      if (editable && members.length >= 2) {
         const form = document.createElement('div');
         form.className = 'fixture-form';
         const byIdLocal = {};
@@ -774,23 +880,27 @@ function renderGroupsPanel(el, doc) {
           if (hs === '' || as === '') { showToast('Enter both scores'); return; }
           addMatch(L, home, away, parseInt(hs, 10), parseInt(as, 10));
         };
+      }
 
-        const matches = doc.matches.filter((m) => m.group === L);
-        if (matches.length) {
-          const list = document.createElement('div');
-          list.className = 'fixture-list';
-          matches.forEach((m) => {
-            const row = document.createElement('div');
-            row.className = 'fixture-row';
-            row.innerHTML = '<span>' + esc(byIdLocal[m.homeId] ? byIdLocal[m.homeId].name : '?') + ' ' + m.homeScore + ' – ' + m.awayScore + ' ' + esc(byIdLocal[m.awayId] ? byIdLocal[m.awayId].name : '?') + '</span>';
+      const matches = doc.matches.filter((m) => m.group === L);
+      if (matches.length) {
+        const byIdLocal2 = {};
+        doc.teams.forEach((t) => { byIdLocal2[t.id] = t; });
+        const list = document.createElement('div');
+        list.className = 'fixture-list';
+        matches.forEach((m) => {
+          const row = document.createElement('div');
+          row.className = 'fixture-row';
+          row.innerHTML = '<span>' + esc(byIdLocal2[m.homeId] ? byIdLocal2[m.homeId].name : '?') + ' ' + m.homeScore + ' – ' + m.awayScore + ' ' + esc(byIdLocal2[m.awayId] ? byIdLocal2[m.awayId].name : '?') + '</span>';
+          if (editable) {
             const x = document.createElement('button');
             x.className = 'x'; x.textContent = '✕'; x.title = 'Remove result';
             x.onclick = () => removeMatch(m.id);
             row.appendChild(x);
-            list.appendChild(row);
-          });
-          sPanel.appendChild(list);
-        }
+          }
+          list.appendChild(row);
+        });
+        sPanel.appendChild(list);
       }
       rightCol.appendChild(sPanel);
     });
@@ -802,19 +912,22 @@ function renderGroupsPanel(el, doc) {
 function makeTeamChip(t, onRemove) {
   const chip = document.createElement('div');
   chip.className = 'chip';
-  chip.draggable = true;
+  chip.draggable = editable;
+  if (!editable) chip.style.cursor = 'default';
   chip.innerHTML = '<span>' + esc(t.name) + '</span>';
-  const x = document.createElement('button');
-  x.className = 'x'; x.textContent = '✕';
-  x.title = onRemove ? 'Remove from group' : 'Remove team';
-  x.onclick = (e) => {
-    e.stopPropagation();
-    if (onRemove) { onRemove(); return; }
-    showConfirm('Remove ' + t.name + '?', 'This removes the team from the division entirely.', 'Remove', () => removeTeam(t.id));
-  };
-  chip.appendChild(x);
-  chip.addEventListener('dragstart', (e) => { chip.classList.add('dragging'); e.dataTransfer.setData('text/plain', t.id); e.dataTransfer.effectAllowed = 'move'; });
-  chip.addEventListener('dragend', () => chip.classList.remove('dragging'));
+  if (editable) {
+    const x = document.createElement('button');
+    x.className = 'x'; x.textContent = '✕';
+    x.title = onRemove ? 'Remove from group' : 'Remove team';
+    x.onclick = (e) => {
+      e.stopPropagation();
+      if (onRemove) { onRemove(); return; }
+      showConfirm('Remove ' + t.name + '?', 'This removes the team from the division entirely.', 'Remove', () => removeTeam(t.id));
+    };
+    chip.appendChild(x);
+    chip.addEventListener('dragstart', (e) => { chip.classList.add('dragging'); e.dataTransfer.setData('text/plain', t.id); e.dataTransfer.effectAllowed = 'move'; });
+    chip.addEventListener('dragend', () => chip.classList.remove('dragging'));
+  }
   return chip;
 }
 
@@ -822,22 +935,26 @@ function renderBracketPanel(el, doc) {
   const panel = document.createElement('div');
   panel.className = 'panel';
   panel.innerHTML = '<h2>Set Up Bracket</h2>';
-  const row = document.createElement('div');
-  row.className = 'setup-row';
-  row.innerHTML =
-    '<label style="font-weight:700">Bracket size</label>' +
-    '<select id="bracketSizeSel">' + [2, 4, 8, 16].map((n) => '<option value="' + n + '"' + (n === doc.bracketSize ? ' selected' : '') + '>' + n + ' teams</option>').join('') + '</select>' +
-    '<button class="btn primary" id="setBracketBtn">Set size</button>' +
-    '<button class="btn gold" id="fillWinnersBtn">Fill from Group Winners</button>';
-  panel.appendChild(row);
-  row.querySelector('#setBracketBtn').onclick = () => setBracketSize(parseInt(document.getElementById('bracketSizeSel').value, 10));
-  row.querySelector('#fillWinnersBtn').onclick = fillFromGroupWinners;
+  if (editable) {
+    const row = document.createElement('div');
+    row.className = 'setup-row';
+    row.innerHTML =
+      '<label style="font-weight:700">Bracket size</label>' +
+      '<select id="bracketSizeSel">' + [2, 4, 8, 16].map((n) => '<option value="' + n + '"' + (n === doc.bracketSize ? ' selected' : '') + '>' + n + ' teams</option>').join('') + '</select>' +
+      '<button class="btn primary" id="setBracketBtn">Set size</button>' +
+      '<button class="btn gold" id="fillWinnersBtn">Fill from Group Winners</button>';
+    panel.appendChild(row);
+    row.querySelector('#setBracketBtn').onclick = () => setBracketSize(parseInt(document.getElementById('bracketSizeSel').value, 10));
+    row.querySelector('#fillWinnersBtn').onclick = fillFromGroupWinners;
+  } else {
+    panel.innerHTML += '<div class="muted">' + (doc.bracketSize || 'No') + ' team bracket — sign in to change.</div>';
+  }
   el.appendChild(panel);
 
   if (doc.bracketSize === 0) {
     const empty = document.createElement('div');
     empty.className = 'panel';
-    empty.innerHTML = '<div class="empty-state">Pick a bracket size above to get started.</div>';
+    empty.innerHTML = '<div class="empty-state">' + (editable ? 'Pick a bracket size above to get started.' : 'The bracket has not been set up yet.') + '</div>';
     el.appendChild(empty);
     return;
   }
@@ -847,25 +964,27 @@ function renderBracketPanel(el, doc) {
   const placed = new Set(doc.bracketSlots.filter(Boolean));
   const unplaced = doc.teams.filter((t) => !placed.has(t.id));
 
-  const poolPanel = document.createElement('div');
-  poolPanel.className = 'panel';
-  poolPanel.innerHTML = '<h2>Unplaced Teams — drag into Round 1</h2>';
-  const poolList = document.createElement('div');
-  poolList.className = 'pool-list';
-  poolList.style.flexDirection = 'row';
-  poolList.style.flexWrap = 'wrap';
-  if (unplaced.length === 0) poolList.innerHTML = '<div class="muted">Every team is placed.</div>';
-  unplaced.forEach((t) => {
-    const chip = document.createElement('div');
-    chip.className = 'chip';
-    chip.style.cursor = 'grab';
-    chip.draggable = true;
-    chip.textContent = t.name;
-    chip.addEventListener('dragstart', (e) => { e.dataTransfer.setData('text/plain', t.id); e.dataTransfer.effectAllowed = 'move'; });
-    poolList.appendChild(chip);
-  });
-  poolPanel.appendChild(poolList);
-  el.appendChild(poolPanel);
+  if (editable) {
+    const poolPanel = document.createElement('div');
+    poolPanel.className = 'panel';
+    poolPanel.innerHTML = '<h2>Unplaced Teams — drag into Round 1</h2>';
+    const poolList = document.createElement('div');
+    poolList.className = 'pool-list';
+    poolList.style.flexDirection = 'row';
+    poolList.style.flexWrap = 'wrap';
+    if (unplaced.length === 0) poolList.innerHTML = '<div class="muted">Every team is placed.</div>';
+    unplaced.forEach((t) => {
+      const chip = document.createElement('div');
+      chip.className = 'chip';
+      chip.style.cursor = 'grab';
+      chip.draggable = true;
+      chip.textContent = t.name;
+      chip.addEventListener('dragstart', (e) => { e.dataTransfer.setData('text/plain', t.id); e.dataTransfer.effectAllowed = 'move'; });
+      poolList.appendChild(chip);
+    });
+    poolPanel.appendChild(poolList);
+    el.appendChild(poolPanel);
+  }
 
   const bracketPanel = document.createElement('div');
   bracketPanel.className = 'panel';
@@ -922,7 +1041,7 @@ function makeMatchCard(doc, byId, round, matchIndex, homeId, awayId) {
   const key = 'r' + round + 'm' + matchIndex;
   const rec = doc.bracketScores[key] || { homeScore: null, awayScore: null, winnerId: null };
 
-  if (round === 0) {
+  if (round === 0 && editable) {
     card.classList.add('drop-target');
     const slotIndex = matchIndex * 2;
     const slotIndex2 = matchIndex * 2 + 1;
@@ -950,18 +1069,18 @@ function makeMatchCard(doc, byId, round, matchIndex, homeId, awayId) {
       input.type = 'number'; input.min = '0';
       input.value = (isHome ? rec.homeScore : rec.awayScore) ?? '';
       input.dataset.role = isHome ? 'home' : 'away';
+      input.disabled = !editable;
       row.appendChild(input);
-      if (round === 0) {
+      if (round === 0 && editable) {
         const rm = document.createElement('button');
         rm.className = 'x'; rm.title = 'Clear slot'; rm.textContent = '✕'; rm.style.marginLeft = '4px';
         rm.style.border = 'none'; rm.style.background = 'transparent'; rm.style.color = 'var(--steel)'; rm.style.cursor = 'pointer';
-        rm.onclick = () => clearSlot(isHome ? slotIndexOf(round, matchIndex, true) : slotIndexOf(round, matchIndex, false));
+        rm.onclick = () => clearSlot(isHome ? matchIndex * 2 : matchIndex * 2 + 1);
         row.appendChild(rm);
       }
     }
     return row;
   };
-  function slotIndexOf(r, m, home) { return home ? m * 2 : m * 2 + 1; }
 
   if (!homeId && !awayId) {
     card.innerHTML = '<div class="match-empty">Waiting for teams</div>';
@@ -971,7 +1090,7 @@ function makeMatchCard(doc, byId, round, matchIndex, homeId, awayId) {
   card.appendChild(makeRow(homeId, true));
   card.appendChild(makeRow(awayId, false));
 
-  if (homeId && awayId) {
+  if (homeId && awayId && editable) {
     const actions = document.createElement('div');
     actions.className = 'match-actions';
     const saveBtn = document.createElement('button');
